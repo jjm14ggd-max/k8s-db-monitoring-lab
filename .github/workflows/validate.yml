@@ -1,0 +1,29 @@
+# 매니페스트·알람·대시보드의 "계약"이 깨지면 PR을 막는다.
+#   - 클러스터 선언 구조(인스턴스 3, anti-affinity, 백업, exporter)
+#   - 알람 10종의 필수 필드와 메트릭 계약
+#   - 대시보드 JSON 구조와 알람↔대시보드 메트릭 일치
+name: validate
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  contract:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: 의존성
+        run: pip install pyyaml
+      - name: 계약 검증
+        run: python scripts/validate.py
+      - name: 대시보드 JSON 문법
+        run: python -m json.tool monitoring/grafana-dba-dashboard.json > /dev/null
+      - name: 매니페스트 YAML 파싱
+        run: >-
+          python -c "import glob,yaml;
+          [list(yaml.safe_load_all(open(f))) for f in glob.glob('**/*.yaml', recursive=True)];
+          print('yaml ok')"
