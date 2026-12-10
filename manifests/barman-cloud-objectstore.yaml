@@ -1,0 +1,63 @@
+# =============================================================================
+#  (선택) Barman Cloud Plugin 방식의 백업 설정 — CNPG 1.25+
+#  필명 minidata
+#
+#  왜 이 파일이 따로 있나
+#   - manifests/cnpg-cluster.yaml 의 in-tree `spec.backup.barmanObjectStore`는
+#     CNPG 1.25부터 deprecated, 이후 릴리스에서 제거 예정이다.
+#   - 현재 권장 경로는 barman-cloud 플러그인이다: ObjectStore CRD를 만들고
+#     Cluster.spec.plugins 로 연결한다. 백업/복구 로직이 오퍼레이터 밖으로
+#     나오므로 오브젝트 스토어 쪽 정책을 한 곳(ObjectStore)에서 관리할 수 있다.
+#
+#  주의
+#   - 플러그인 버전에 따라 apiVersion/필드가 다를 수 있다. 설치한 플러그인의
+#     CRD를 `kubectl explain objectstore.spec` 으로 확인하고 적용할 것.
+#   - 플러그인을 설치하지 않았다면 이 파일은 적용하지 말 것(클러스터가 대기 상태가 된다).
+#   - cnpg-cluster.yaml 과 동시에 적용하면 백업 설정이 두 곳에 존재하게 되므로,
+#     이관할 때는 in-tree 블록을 먼저 제거한다.
+# =============================================================================
+apiVersion: barmancloud.cnpg.io/v1
+kind: ObjectStore
+metadata:
+  name: pg-orders-s3
+  namespace: database
+  labels:
+    app.kubernetes.io/part-of: minidata-lab
+spec:
+  # base backup은 standby에서, WAL은 primary/standby 어디서든 아카이빙된다.
+  configuration:
+    destinationPath: s3://minidata-pg-backups/pg-orders
+    endpointURL: https://s3.ap-northeast-2.amazonaws.com
+    s3Credentials:
+      accessKeyId:
+        name: pg-orders-backup-s3
+        key: ACCESS_KEY_ID
+      secretAccessKey:
+        name: pg-orders-backup-s3
+        key: ACCESS_KEY_SECRET
+      region:
+        name: pg-orders-backup-s3
+        key: REGION
+    wal:
+      compression: gzip
+      maxParallel: 4
+    data:
+      compression: gzip
+      jobs: 2
+  retentionPolicy: "30d"
+---
+# 위 ObjectStore를 클러스터에 연결하는 패치.
+#   kubectl -n database patch cluster pg-orders --type merge -p "$(cat <<'EOF'
+#   spec:
+#     plugins:
+#       - name: barman-cloud.cloudnative-pg.io
+#         isWALArchiver: true
+#         parameters:
+#           barmanObjectName: pg-orders-s3
+#   EOF
+#   )"
+#
+# 연결 후 확인
+#   kubectl -n database get objectstore pg-orders-s3
+#   kubectl cnpg status pg-orders        # Continuous Archiving: working
+#   kubectl cnpg backup pg-orders        # 수동 base backup 1회

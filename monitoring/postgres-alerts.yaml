@@ -1,0 +1,440 @@
+# =============================================================================
+#  PostgreSQL(CloudNativePG) 알람 10종 — PrometheusRule
+#  필명 minidata
+#
+#  전제
+#   - kube-prometheus-stack(Prometheus Operator) 환경
+#   - CNPG 클러스터가 monitoring.enablePodMonitor: true → 오퍼레이터가 PodMonitor를
+#     만들고, 내장 exporter가 각 파드의 :9187/metrics 를 노출한다
+#   - PVC 사용률 알람만 kubelet 지표(kube-prometheus-stack 기본 수집)를 쓴다
+#
+#  설계 원칙
+#   1. 알람은 "증상"이 아니라 DBA가 조치할 수 있는 대상에 건다.
+#   2. 모든 알람에 runbook(진단 SQL → 조치 → 확인)을 달고, 파일 주석에 절차를 남긴다.
+#   3. 임계값은 숫자 하나로 끝내지 않는다. `for`(지속시간)와 두 조건(절대값+추세)을
+#      함께 써서, 일시적 스파이크나 한산한 시간대의 비율 왜곡으로 울리지 않게 한다.
+#   4. 메트릭 이름은 CNPG 1.25 / PostgreSQL 16 기준이다. 버전에 따라 달라질 수
+#      있으니 README.md "6. 메트릭 계약"의 확인 명령으로 1회 대조한다.
+#
+#  runbook_url은 사내 런북 주소 자리표시자다(공개 저장소에 사내 주소를 넣지 않는다).
+# =============================================================================
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: cnpg-postgres-alerts
+  namespace: monitoring
+  labels:
+    # kube-prometheus-stack을 ruleSelectorNilUsesHelmValues=false 로 설치하면
+    # 라벨과 무관하게 선택된다. 기본값 설치라면 이 라벨이 선택 조건이다.
+    release: kube-prometheus-stack
+    app.kubernetes.io/name: cnpg-postgres-alerts
+    app.kubernetes.io/part-of: minidata-lab
+spec:
+  groups:
+    # =========================================================================
+    # A. 가용성 (HA) — "지금 쓰기가 되는가", "넘어갈 곳이 있는가"
+    # =========================================================================
+    - name: cnpg.ha
+      interval: 30s
+      rules:
+        # ---------------------------------------------------------------------
+        # 1. 복제 지연
+        #    async 복제에서 lag = 곧 RPO다. 5초면 "장애 시 최대 5초 유실"을
+        #    받아들인다는 뜻이고, 그 숫자가 SLO·백업 주기와 맞아야 한다.
+        #    for: 2m — 체크포인트 폭주나 대량 배치로 잠깐 튀는 것은 걸러낸다.
+        #
+        #    Runbook
+        #      1) 어느 스탠바이가 뒤처지는지: pod 라벨
+        #      2) 프라이머리: SELECT pg_current_wal_lsn(), 
+        #                    pg_wal_lsn_diff(pg_current_wal_lsn(), replay_lsn)
+        #         FROM pg_stat_replication;
+        #      3) 스탠바이: SELECT status, received_lsn, latest_end_lsn FROM pg_stat_wal_receiver;
+        #      4) 흔한 원인 — max_wal_size 부족으로 체크포인트 폭주, 인덱스 재생성 같은
+        #         대량 WAL, 스탠바이 디스크 IOPS 포화, 노드 간 네트워크
+        #      5) 지속되면 백업(barman)의 마지막 성공 시각을 확인해 실제 RPO를 가늠한다
+        #      6) 복구 후에도 계속되면 standby 재구축(kubectl cnpg destroy/join) 검토
+        # ---------------------------------------------------------------------
+        - alert: CNPGReplicationLagHigh
+          expr: max by (namespace, cluster, pod) (cnpg_pg_replication_lag) > 5
+          for: 2m
+          labels:
+            severity: warning
+            component: postgresql
+            team: data-platform
+          annotations:
+            summary: "{{ $labels.cluster }} 스탠바이 {{ $labels.pod }} 복제 지연 {{ printf \"%.1f\" $value }}s"
+            description: >-
+              재시작(replay) 지연이 5초를 넘었다. 이 상태에서 프라이머리가 죽으면
+              최대 {{ printf "%.0f" $value }}초만큼의 트랜잭션이 유실된다.
+              WAL 생성량과 스탠바이 I/O를 먼저 확인하라.
+            runbook: "프라이머리에서 pg_stat_replication, 스탠바이에서 pg_stat_wal_receiver 확인 → WAL 급증/IO/네트워크 구분 → 백업 최근 성공 시각으로 실제 RPO 확인"
+            runbook_url: "https://runbooks.minidata.internal/postgresql/#cnpgreplicationlaghigh"
+
+        # ---------------------------------------------------------------------
+        # 2. 장기 트랜잭션
+        #    60초 넘는 트랜잭션은 (a) autovacuum을 막아 블로트·xid 소진을 앞당기고
+        #    (b) DDL/인덱스 변경을 대기시키고 (c) 락을 오래 잡는다.
+        #    OLTP에서 60초는 "정상 업무"로 보기 어렵다 → warning, 10분이면 critical 승격.
+        #
+        #    Runbook
+        #      1) SELECT pid, now()-xact_start AS dur, state, wait_event_type, wait_event,
+        #                left(query,120) FROM pg_stat_activity
+        #          WHERE xact_start IS NOT NULL ORDER BY dur DESC LIMIT 10;
+        #      2) 이 트랜잭션이 잡은 락: SELECT * FROM pg_locks WHERE pid = <pid>;
+        #         기다리는 쪽: SELECT pg_blocking_pids(<pid>);
+        #      3) 원인 — 커밋 안 한 채 잠든 세션(idle in transaction), 배치, 잘못된 ORM 설정
+        #      4) 조치 — 애플리케이션 타임아웃/커넥션 반납 확인 후 필요하면
+        #         SELECT pg_terminate_backend(<pid>); (먼저 statement_timeout·idle_in_transaction_session_timeout 적용)
+        #      5) 같은 트랜잭션의 xmin이 autovacuum을 막고 있지 않은지:
+        #         SELECT pid, backend_xmin, age(backend_xmin) FROM pg_stat_activity
+        #          WHERE backend_xmin IS NOT NULL;
+        # ---------------------------------------------------------------------
+        - alert: CNPGLongRunningTransaction
+          expr: max by (namespace, cluster, pod) (cnpg_backends_max_tx_duration_seconds) > 60
+          for: 2m
+          labels:
+            severity: warning
+            component: postgresql
+            team: data-platform
+          annotations:
+            summary: "{{ $labels.cluster }} {{ $labels.pod }} 최장 트랜잭션 {{ printf \"%.0f\" $value }}s"
+            description: >-
+              60초를 넘는 트랜잭션이 있다. autovacuum 지연(xmin 고정), 락 대기,
+              DDL 블로킹으로 이어진다. 10분 이상 지속되면 critical로 승격해 처리한다.
+            runbook: "pg_stat_activity에서 xact_start 기준 상위 확인 → pg_locks/pg_blocking_pids로 피해 범위 → idle in transaction 여부 → 필요 시 pg_terminate_backend"
+            runbook_url: "https://runbooks.minidata.internal/postgresql/#cnpglongrunningtransaction"
+
+        # ---------------------------------------------------------------------
+        # 3. 커넥션 포화
+        #    인스턴스별 사용률 = (해당 파드의 총 백엔드 수) / (그 파드의 max_connections).
+        #    합계로 계산하면 스탠바이까지 섞여 비율이 희석되므로 pod 단위로 본다.
+        #    85%에서 울리는 이유: 남은 15%는 슈퍼유저 예약(기본 3) + 모니터링 +
+        #    운영자 psql + PgBouncer 관리 접속의 몫이다. 100%에 닿으면 신규 접속이
+        #    거부되어 장애로 보이지만, 85%면 아직 "줄일 시간"이 있다.
+        #
+        #    Runbook
+        #      1) SELECT usename, state, count(*) FROM pg_stat_activity GROUP BY 1,2 ORDER BY 3 DESC;
+        #      2) idle in transaction / long-lived: idle_in_transaction_session_timeout 확인
+        #      3) 애플리케이션 커넥션 풀 크기 × 파드 수 ≤ max_connections × 0.8 인지 확인
+        #      4) max_connections를 올리면 백엔드당 메모리가 곱해진다 → shared_buffers와
+        #         함께 재계산(README 4장). 급하면 PgBouncer(transaction pooling)를 앞에 둔다.
+        # ---------------------------------------------------------------------
+        - alert: CNPGConnectionSaturationHigh
+          expr: |
+            (
+              (
+                sum by (namespace, cluster, pod) (cnpg_backends_total)
+                /
+                max by (namespace, cluster, pod) (
+                  cnpg_pg_settings_setting{name="max_connections"}
+                )
+              ) * 100
+            ) > 85
+          for: 5m
+          labels:
+            severity: warning
+            component: postgresql
+            team: data-platform
+          annotations:
+            summary: "{{ $labels.cluster }} {{ $labels.pod }} 커넥션 {{ printf \"%.0f\" $value }}% 사용"
+            description: >-
+              max_connections의 85%를 넘겼다. 남은 여유는 운영자·모니터링 몫이다.
+              이대로면 신규 접속 거부로 서비스 오류가 난다.
+            runbook: "pg_stat_activity를 usename/state로 집계 → idle in transaction·누수 확인 → 앱 풀 크기 재계산 → 필요 시 PgBouncer 또는 max_connections 조정"
+            runbook_url: "https://runbooks.minidata.internal/postgresql/#cnpgconnectionsaturationhigh"
+
+        # ---------------------------------------------------------------------
+        # 4. 데드락 발생
+        #    데드락은 "세션을 죽여서" 해결하는 것이 아니라 락 획득 순서를 고쳐서
+        #    없앤다. 발생 0건이 목표이므로 10분 창에서 1건이라도 있으면 알린다.
+        #    (for: 0m — 이미 발생한 사실이므로 지연할 이유가 없다)
+        #
+        #    Runbook
+        #      1) PostgreSQL 로그에서 "deadlock detected" 블록(두 트랜잭션의 문장)을 찾는다
+        #         → kubectl -n database logs pg-orders-1 | grep -A20 "deadlock detected"
+        #      2) 같은 테이블을 서로 다른 순서로 UPDATE 하는 코드 경로를 찾는다
+        #      3) 조치 — 락 순서 통일(항상 PK 오름차순), 트랜잭션 단축, 재시도(백오프) 추가
+        #      4) 재발 감시: SELECT datname, deadlocks FROM pg_stat_database;
+        # ---------------------------------------------------------------------
+        - alert: CNPGDeadlockDetected
+          expr: |
+            sum by (namespace, cluster, datname) (
+              increase(cnpg_pg_stat_database_deadlocks[10m])
+            ) > 0
+          for: 0m
+          labels:
+            severity: warning
+            component: postgresql
+            team: data-platform
+          annotations:
+            summary: "{{ $labels.cluster }}/{{ $labels.datname }} 데드락 {{ printf \"%.0f\" $value }}건 (10분)"
+            description: >-
+              데드락이 발생했다. PostgreSQL이 한쪽을 자동 롤백하므로 데이터는
+              안전하지만, 같은 코드 경로가 반복되면 사용자에게 500이 보인다.
+            runbook: "로그에서 deadlock detected 블록 확인 → 서로 반대 순서로 잡는 트랜잭션 찾기 → 락 순서 통일 또는 재시도 로직"
+            runbook_url: "https://runbooks.minidata.internal/postgresql/#cnpgdeadlockdetected"
+
+        # ---------------------------------------------------------------------
+        # 5. XID 래프어라운드 위험 (70% 도달)
+        #    32비트 xid 공간 2,147,483,647의 70% ≈ 15.0억.
+        #    1,000 tx/s면 남은 30%(6.4억)를 7.5일 만에, 10,000 tx/s면 18시간 만에
+        #    소진한다. 그래서 "남은 시간"이 아니라 "비율"로 건다.
+        #    놓치면 PostgreSQL이 쓰기를 멈추고(read-only) 복구에 긴 downtime이 필요하다.
+        #
+        #    Runbook
+        #      1) SELECT datname, age(datfrozenxid) FROM pg_database ORDER BY 2 DESC;
+        #      2) autovacuum을 막는 것 찾기
+        #         - 장기 트랜잭션(xmin): SELECT pid, age(backend_xmin) FROM pg_stat_activity
+        #           WHERE backend_xmin IS NOT NULL ORDER BY 2 DESC;
+        #         - 비활성 복제 슬롯: SELECT slot_name, active, 
+        #             pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn))
+        #           FROM pg_replication_slots WHERE NOT active;
+        #         - 미완료 prepared transaction: SELECT * FROM pg_prepared_xacts;
+        #         - 2PC를 쓰는 앱이 오래 잡고 있는지
+        #      3) 조치 — 막는 트랜잭션 종료 → VACUUM (FREEZE) 우선순위 테이블
+        #         (autovacuum_freeze_max_age 도달 테이블은 자동으로 freeze vacuum이 돈다)
+        #      4) 90% 이상이면 maintenance window를 잡고 단일 사용자 모드 VACUUM FREEZE 검토
+        #
+        #    메트릭 주의: 이 지표는 CNPG 버전에 따라 이름이 다를 수 있다.
+        #    README "6. 메트릭 계약"의 확인 명령으로 대조하라.
+        # ---------------------------------------------------------------------
+        - alert: CNPGTransactionIDWraparoundRisk
+          expr: |
+            100 * max by (namespace, cluster, datname) (cnpg_pg_database_xid_age)
+            / 2147483647 > 70
+          for: 5m
+          labels:
+            severity: critical
+            component: postgresql
+            team: data-platform
+          annotations:
+            summary: "{{ $labels.cluster }}/{{ $labels.datname }} XID 사용률 {{ printf \"%.1f\" $value }}% (임계 70%)"
+            description: >-
+              XID 공간이 70% 소진됐다. 남은 양은 트랜잭션 처리량에 비례해 줄어든다.
+              autovacuum을 막는 장기 트랜잭션·비활성 복제 슬롯·prepared xact를
+              먼저 제거하고, freeze vacuum을 앞당겨라.
+            runbook: "pg_database.datfrozenxid 나이 확인 → xmin을 잡는 세션/슬롯/2PC 제거 → VACUUM (FREEZE) → 90% 이상이면 다운타임 계획"
+            runbook_url: "https://runbooks.minidata.internal/postgresql/#cnpgtransactionidwraparoundrisk"
+
+        # ---------------------------------------------------------------------
+        # 6. 캐시 히트율 급락
+        #    "90% 미만"만 보면 한산한 새벽에 비율이 흔들려도 울린다.
+        #    그래서 (a) 절대값 90% 미만 AND (b) 1시간 전보다 5%p 이상 하락,
+        #    두 조건을 함께 요구한다. OLTP에서 정상은 99%대다.
+        #
+        #    Runbook
+        #      1) 테이블별로 어디서 미스가 나는지:
+        #         SELECT relname, heap_blks_read, heap_blks_hit,
+        #                round(100*heap_blks_hit::numeric/nullif(heap_blks_hit+heap_blks_read,0),2) hit
+        #         FROM pg_statio_user_tables ORDER BY heap_blks_read DESC LIMIT 10;
+        #      2) 갑자기 풀스캔이 늘었는지: pg_stat_statements에서 shared_blks_read 상위
+        #      3) 원인 — 통계 변경으로 플랜 뒤집힘, 새 배치, shared_buffers 부족, 대량 배치
+        #      4) 조치 — 인덱스/쿼리 수정이 먼저. shared_buffers 증설은 재기동이 필요하다.
+        # ---------------------------------------------------------------------
+        - alert: CNPGCacheHitRatioDrop
+          expr: |
+            (
+              100 * sum by (namespace, cluster) (rate(cnpg_pg_stat_database_blks_hit[5m]))
+              / clamp_min(
+                  sum by (namespace, cluster) (rate(cnpg_pg_stat_database_blks_hit[5m]))
+                  + sum by (namespace, cluster) (rate(cnpg_pg_stat_database_blks_read[5m])),
+                  1
+                )
+            ) < 90
+            and
+            (
+              (
+                100 * sum by (namespace, cluster) (rate(cnpg_pg_stat_database_blks_hit[1h] offset 5m))
+                / clamp_min(
+                    sum by (namespace, cluster) (rate(cnpg_pg_stat_database_blks_hit[1h] offset 5m))
+                    + sum by (namespace, cluster) (rate(cnpg_pg_stat_database_blks_read[1h] offset 5m)),
+                    1
+                  )
+              )
+              -
+              (
+                100 * sum by (namespace, cluster) (rate(cnpg_pg_stat_database_blks_hit[5m]))
+                / clamp_min(
+                    sum by (namespace, cluster) (rate(cnpg_pg_stat_database_blks_hit[5m]))
+                    + sum by (namespace, cluster) (rate(cnpg_pg_stat_database_blks_read[5m])),
+                    1
+                  )
+              )
+            ) > 5
+          for: 10m
+          labels:
+            severity: warning
+            component: postgresql
+            team: data-platform
+          annotations:
+            summary: "{{ $labels.cluster }} 캐시 히트율 {{ printf \"%.1f\" $value }}% (90% 미만, 1시간 대비 5%p↓)"
+            description: >-
+              버퍼 캐시 히트율이 떨어졌다. 쿼리가 바뀌었거나(플랜 변경·풀스캔),
+              working set이 메모리를 넘었거나, 배치가 캐시를 밀어냈다.
+            runbook: "pg_statio_user_tables로 미스 상위 테이블 → pg_stat_statements로 shared_blks_read 상위 쿼리 → 플랜/인덱스 먼저, shared_buffers는 마지막"
+            runbook_url: "https://runbooks.minidata.internal/postgresql/#cnpgcachehitratiodrop"
+
+    # =========================================================================
+    # B. 용량 — "언제 멈추는가"
+    # =========================================================================
+    - name: cnpg.capacity
+      interval: 30s
+      rules:
+        # ---------------------------------------------------------------------
+        # 7. PVC 사용률 80%
+        #    PostgreSQL은 100%가 되면 쓰기를 멈춘다. 게다가 운영 작업이 여유를 더
+        #    요구한다: VACUUM FULL은 테이블 크기만큼, 인덱스 재생성은 인덱스 크기만큼,
+        #    체크포인트/WAL 폭주는 수 GB를 순간적으로 쓴다. 그래서 80%에서 알리고
+        #    90%를 넘으면 확장 또는 정리를 먼저 끝낸다.
+        #    PVC 이름 규칙: <cluster>-<n> (CNPG가 만든다). WAL 볼륨도 같은 규칙이다.
+        #
+        #    더 좋은 형태(선택): predict_linear(kubelet_volume_stats_available_bytes[6h], 4*24*3600) < 0
+        #    → "4일 안에 고갈"을 80%에 닿기 전에 잡는다. 다만 증가율이 들쭉날쭉한
+        #      랩에서는 오탐이 많아 임계값 알람을 기본으로 두었다.
+        #
+        #    Runbook
+        #      1) kubectl -n database get pvc → 사용률/용량
+        #      2) 큰 객체: SELECT relname, pg_size_pretty(pg_total_relation_size(oid))
+        #         FROM pg_class WHERE relkind IN ('r','i') ORDER BY pg_total_relation_size(oid) DESC LIMIT 10;
+        #      3) WAL 점유: SELECT count(*), pg_size_pretty(sum(size)) FROM pg_ls_waldir();
+        #         비활성 복제 슬롯이 WAL을 붙잡고 있는지 확인
+        #      4) 조치 — StorageClass가 allowVolumeExpansion이면 kubectl patch로 증설,
+        #         아니면 새 클러스터로 이전. 삭제·아카이브로 줄이는 것은 마지막 수단.
+        # ---------------------------------------------------------------------
+        - alert: CNPGPersistentVolumeFillingUp
+          expr: |
+            (
+              (
+                max by (namespace, persistentvolumeclaim) (
+                  kubelet_volume_stats_used_bytes{persistentvolumeclaim=~"pg-orders-.*"}
+                )
+                /
+                max by (namespace, persistentvolumeclaim) (
+                  kubelet_volume_stats_capacity_bytes{persistentvolumeclaim=~"pg-orders-.*"}
+                )
+              ) * 100
+            ) > 80
+          for: 10m
+          labels:
+            severity: warning
+            component: storage
+            team: data-platform
+          annotations:
+            summary: "{{ $labels.persistentvolumeclaim }} 사용률 {{ printf \"%.1f\" $value }}%"
+            description: >-
+              DB 볼륨이 80%를 넘었다. 100%에서 쓰기가 멈추고, VACUUM FULL 같은
+              운영 작업은 테이블 크기만큼의 여유를 더 요구한다.
+            runbook: "pvc/오브젝트 크기 확인 → 비활성 복제 슬롯·WAL 점유 확인 → 볼륨 증설(allowVolumeExpansion) 또는 아카이브"
+            runbook_url: "https://runbooks.minidata.internal/postgresql/#cnpgpersistentvolumefillingup"
+
+    # =========================================================================
+    # C. 백업·무결성 — "복구할 수 있는가"
+    # =========================================================================
+    - name: cnpg.backup
+      interval: 30s
+      rules:
+        # ---------------------------------------------------------------------
+        # 8. WAL 아카이빙 실패
+        #    백업이 "있다"가 아니라 "복구된다"를 보장하는 것은 WAL 아카이빙이다.
+        #    아카이빙이 실패하면 barman 오브젝트 스토어의 PITR 범위가 끊기고,
+        #    pg_wal이 쌓여 디스크를 채운 뒤 결국 쓰기가 멈춘다.
+        #    15분 창에서 1건이라도 실패하면 critical — RPO가 이미 깨졌다는 뜻이다.
+        #
+        #    Runbook
+        #      1) kubectl cnpg status pg-orders → Backup / Continuous Archiving 상태
+        #      2) SELECT * FROM pg_stat_archiver;  (last_failed_wal, last_failed_time)
+        #      3) barman-cloud 로그(인스턴스 로그)에서 S3 오류(403/404/네트워크) 확인
+        #      4) 자주 있는 원인 — IAM 키 만료/권한 변경, 버킷 정책, endpoint 오타,
+        #         오브젝트 스토어 장애
+        #      5) 복구 후 수동 백업 1회: kubectl cnpg backup pg-orders → 성공과
+        #         last_archived_time 갱신 확인. 밀린 WAL이 한꺼번에 올라가며
+        #         대역폭을 먹지 않는지 본다.
+        # ---------------------------------------------------------------------
+        - alert: CNPGWALArchiveFailing
+          expr: |
+            sum by (namespace, cluster) (
+              increase(cnpg_pg_stat_archiver_failed_count[15m])
+            ) > 0
+          for: 5m
+          labels:
+            severity: critical
+            component: backup
+            team: data-platform
+          annotations:
+            summary: "{{ $labels.cluster }} WAL 아카이빙 실패 {{ printf \"%.0f\" $value }}건 (15분)"
+            description: >-
+              WAL이 오브젝트 스토어로 올라가지 못하고 있다. PITR 복구 범위가
+              끊겼고, pg_wal이 쌓이면 디스크 고갈로 이어진다.
+            runbook: "kubectl cnpg status → pg_stat_archiver → barman/S3 오류(권한·키·endpoint) → 수정 후 수동 백업 1회와 last_archived_time 확인"
+            runbook_url: "https://runbooks.minidata.internal/postgresql/#cnpgwalarchivefailing"
+
+        # ---------------------------------------------------------------------
+        # 9. 인스턴스 부족 (desired vs up)
+        #    "죽었다"를 직접 보는 대신, 원하는 인스턴스 수와 실제 살아 있는
+        #    exporter 수를 비교한다. 이러면 (a) 파드 자체가 사라진 경우와
+        #    (b) 파드는 있는데 exporter가 DB에 못 붙는 경우를 함께 잡는다.
+        #    for: 5m — rolling switchover 중의 짧은 공백은 걸러낸다.
+        #    (전체가 사라져 메트릭 자체가 없을 때는 kube-prometheus-stack의
+        #     TargetDown/Watchdog이 담당한다 — 이 규칙은 그 경우 평가되지 않는다)
+        #
+        #    Runbook
+        #      1) kubectl -n database get pods -o wide -L cnpg.io/instanceRole
+        #      2) kubectl -n database describe pod pg-orders-N → 스케줄링/재시작 사유
+        #      3) 노드 상태(kubectl get nodes), PVC attach 오류, OOMKilled 여부
+        #      4) kubectl cnpg status pg-orders → 어느 인스턴스가 primary인지와
+        #         재구축 진행 상황
+        #      5) 단순 재시작이면 오퍼레이터가 재구축한다. 2대 이상 동시에 사라지면
+        #         노드/스토리지 장애를 먼저 의심한다.
+        # ---------------------------------------------------------------------
+        - alert: CNPGInstanceDown
+          expr: |
+            (
+              max by (namespace, cluster) (cnpg_collector_instances)
+              -
+              count by (namespace, cluster) (cnpg_collector_up == 1)
+            ) > 0
+          for: 5m
+          labels:
+            severity: critical
+            component: postgresql
+            team: data-platform
+          annotations:
+            summary: "{{ $labels.cluster }} 인스턴스 {{ printf \"%.0f\" $value }}개 부족"
+            description: >-
+              원하는 인스턴스 수보다 살아 있는 인스턴스가 적다. 남은 노드에
+              여유가 없으면 failover 이후 HA가 회복되지 않는다.
+            runbook: "pod/노드 상태 확인 → describe로 스케줄링·OOM·PVC 오류 확인 → kubectl cnpg status로 재구축 진행 확인"
+            runbook_url: "https://runbooks.minidata.internal/postgresql/#cnpginstancedown"
+
+        # ---------------------------------------------------------------------
+        # 10. 스트리밍 복제 부족 (HA 여유 상실)
+        #     3 인스턴스면 primary 입장에서 스트리밍 스탠바이가 2개여야 한다.
+        #     instances-1 과 비교하므로 클러스터 크기를 바꿔도 규칙이 따라간다.
+        #     파드는 살아 있는데 복제가 끊긴 상태(네트워크·슬롯·복구 실패)를 잡는다.
+        #     이 상태에서 failover하면 오래된 스탠바이로 승격되어 데이터가 유실된다.
+        #
+        #     Runbook
+        #       1) 프라이머리에서 SELECT client_addr, state, sync_state, write_lag,
+        #          flush_lag, replay_lag FROM pg_stat_replication;
+        #       2) state가 streaming이 아닌 행의 원인 → 스탠바이 로그
+        #       3) 복제 슬롯 상태와 WAL 보존: SELECT * FROM pg_replication_slots;
+        #       4) 스탠바이가 오래됐으면 재구축이 빠르다: kubectl cnpg destroy 후 join
+        #          (재구축 중에도 primary는 계속 쓰기 가능)
+        # ---------------------------------------------------------------------
+        - alert: CNPGStreamingReplicasDegraded
+          expr: |
+            max by (namespace, cluster) (cnpg_pg_replication_streaming_replicas)
+            <
+            (max by (namespace, cluster) (cnpg_collector_instances) - 1)
+          for: 5m
+          labels:
+            severity: warning
+            component: postgresql
+            team: data-platform
+          annotations:
+            summary: "{{ $labels.cluster }} 스트리밍 스탠바이 {{ printf \"%.0f\" $value }}개 (기대: 인스턴스 수 - 1)"
+            description: >-
+              프라이머리에 붙은 스트리밍 스탠바이가 기대보다 적다. 지금 failover하면
+              뒤처진 스탠바이로 승격되어 데이터가 유실될 수 있다.
+            runbook: "pg_stat_replication state/lag 확인 → 스탠바이 로그 → 복제 슬롯/WAL 확인 → 필요 시 스탠바이 재구축"
+            runbook_url: "https://runbooks.minidata.internal/postgresql/#cnpgstreamingreplicasdegraded"

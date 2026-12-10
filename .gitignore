@@ -1,0 +1,5 @@
+# 로컬 전용 값과 시크릿은 커밋하지 않는다
+*.local.yaml
+*.secret.yaml
+.env
+__pycache__/

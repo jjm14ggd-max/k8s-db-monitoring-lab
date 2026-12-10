@@ -1,0 +1,191 @@
+# =============================================================================
+#  CloudNativePG PostgreSQL 3-node HA cluster — "pg-orders"
+#  필명 minidata · Kubernetes DB 운영 / 모니터링 랩
+#
+#  구성 : primary 1 + standby 2 (streaming replication, async)
+#  전제 : CloudNativePG operator v1.25+ , namespace "database"
+#  사전 준비(시크릿 3종 생성)는 README.md "7. 로컬에서 띄우기" 참고
+#
+#  설계 판단은 README.md "3. 무엇을 왜 이렇게 선언했나" / "5. 알람 임계값 설계 근거"에
+#  숫자와 함께 적어 두었다. 이 파일은 그 결정의 "실행 가능한 형태"다.
+# =============================================================================
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: pg-orders
+  namespace: database
+  labels:
+    app.kubernetes.io/name: pg-orders
+    app.kubernetes.io/part-of: minidata-lab
+  annotations:
+    minidata.io/owner: minidata
+spec:
+  # ---------------------------------------------------------------------------
+  # 1) 토폴로지
+  # ---------------------------------------------------------------------------
+  # 3 인스턴스 = primary 1 + standby 2.
+  #   - 한 대가 죽어도 쓰기 가능한 primary와 승격 후보가 하나 더 남는다.
+  #   - 2대(primary + standby 1)로 줄이면 노드 유지보수 중 HA가 사라진다.
+  #   - 3대면 노드 1대를 drain 해도 required anti-affinity가 깨지지 않는다
+  #     (4노드 클러스터 기준. 3노드뿐이면 유지보수 중 1대는 Pending이 된다).
+  instances: 3
+
+  # 운영에서는 분기마다 마이너 버전을 올린다. 업그레이드는 rolling switchover로.
+  # PostgreSQL 17을 쓰려면 imageName만 바꾸면 된다(오퍼레이터가 지원하는 태그 사용).
+  imageName: ghcr.io/cloudnative-pg/postgresql:16.6
+
+  # 설정/이미지 변경 시 primary를 새 파드로 옮기는 방식.
+  # switchover: 새 파드가 따라잡은 뒤에 역할을 넘긴다 → 쓰기 중단이 초 단위.
+  # unsupervised: 오퍼레이터가 스스로 수행. 사람이 새벽에 개입하지 않아도 된다.
+  primaryUpdateMethod: switchover
+  primaryUpdateStrategy: unsupervised
+
+  # kubectl cnpg psql, pg_wal_replay_pause 같은 운영 작업에 필요하다.
+  # 운영 클러스터에서는 false로 두고 인증서 기반 접속만 허용하는 편이 안전하다.
+  enableSuperuserAccess: true
+  superuserSecret:
+    name: pg-orders-superuser
+
+  # ---------------------------------------------------------------------------
+  # 2) 스토리지
+  # ---------------------------------------------------------------------------
+  # storageClass를 비워 두면 클러스터 기본 StorageClass를 쓴다.
+  #   EKS gp3 / GKE premium-rwo / minikube standard / kind local-path
+  # 운영에서는 여러 AZ에 걸쳐야 하므로 볼륨의 zone 제약과 anti-affinity를 함께 본다.
+  storage:
+    size: 50Gi
+    # 스토리지 클래스가 allowVolumeExpansion을 지원하면 사용 중에도 볼륨을 늘릴 수 있다.
+    # 80% 알람(#7)을 받았을 때 재기동 없이 확장하는 경로가 이것이다.
+    resizeInUseVolumes: true
+
+  # WAL을 데이터 볼륨과 분리한다.
+  #   + 대량 배치로 WAL이 몰릴 때 데이터 볼륨의 IOPS를 잡아먹지 않는다.
+  #   - 볼륨이 하나 더 늘고, WAL 볼륨이 먼저 차도 똑같이 쓰기가 멈춘다.
+  #     → 두 볼륨 모두 80% 알람 대상이다(monitoring/postgres-alerts.yaml #7).
+  walStorage:
+    size: 10Gi
+
+  # ---------------------------------------------------------------------------
+  # 3) 리소스 (랩 기준: 노트북 kind 3노드에 3파드가 들어가는 크기)
+  #    운영 사이징 공식은 README.md "4. 리소스·파라미터 사이징"
+  # ---------------------------------------------------------------------------
+  resources:
+    requests:
+      cpu: 500m
+      memory: 1Gi
+    limits:
+      cpu: "2"
+      memory: 2Gi
+
+  # ---------------------------------------------------------------------------
+  # 4) 초기 데이터베이스
+  # ---------------------------------------------------------------------------
+  bootstrap:
+    initdb:
+      database: orders
+      owner: orders_app
+      # username/password 키를 가진 Secret (README의 kubectl create secret 참고)
+      secret:
+        name: pg-orders-app
+      encoding: UTF8
+      # 정렬이 필요 없는 식별자/코드 중심 스키마라 C 로케일(가장 빠른 비교).
+      # 다국어 정렬이 필요하면 localeCollate: en_US.utf8 또는 ICU 로케일을 쓴다.
+      localeCType: C
+      localeCollate: C
+      # 페이지 체크섬: 손상 조기 발견. 신규 클러스터에서만 켤 수 있으므로 처음에 켠다.
+      dataChecksums: true
+
+  # ---------------------------------------------------------------------------
+  # 5) PostgreSQL 파라미터
+  # ---------------------------------------------------------------------------
+  postgresql:
+    parameters:
+      # max_connections 은 메모리와 함께 결정한다(README 4장).
+      #   (2GiB − shared_buffers 512MiB − 0.75GiB 여유) ÷ 백엔드당 5MiB ≈ 153 → 150
+      max_connections: "150"
+      shared_buffers: "512MB"
+      effective_cache_size: "1536MB"
+      work_mem: "4MB"
+      maintenance_work_mem: "128MB"
+
+      # 알람이 울렸을 때 "무엇이" 그랬는지 로그에 남겨 둔다 (사후 분석 비용 절감)
+      log_min_duration_statement: "1000"   # ms, 1초 이상 쿼리
+      log_lock_waits: "on"
+      deadlock_timeout: "1s"
+      log_checkpoints: "on"
+      track_io_timing: "on"
+
+      # 상위 쿼리 분석용. CNPG 이미지에 확장이 포함되어 있다.
+      shared_preload_libraries: "pg_stat_statements"
+      pg_stat_statements.max: "5000"
+      pg_stat_statements.track: "all"
+
+      # xid 소진·블로트를 늦추는 쪽으로 autovacuum을 조금 더 자주 돌린다.
+      autovacuum_vacuum_scale_factor: "0.05"
+      autovacuum_vacuum_insert_scale_factor: "0.05"
+
+  # ---------------------------------------------------------------------------
+  # 6) 스케줄링 — 같은 노드에 두 인스턴스가 몰리면 HA가 아니다
+  # ---------------------------------------------------------------------------
+  affinity:
+    enablePodAntiAffinity: true
+    topologyKey: kubernetes.io/hostname
+    # required: 같은 호스트에 2개는 절대 안 된다. 노드가 부족하면 Pending이
+    # 뜨는 편이, "HA인 줄 알았는데 한 노드에 몰려 있는" 것보다 낫다.
+    podAntiAffinityType: required
+    # 여유가 있으면 AZ도 분산한다(preferred: kind/minikube에는 zone 라벨이 없어 무시됨).
+    additionalPodAntiAffinity:
+      preferredDuringSchedulingIgnoredDuringExecution:
+        - weight: 100
+          podAffinityTerm:
+            topologyKey: topology.kubernetes.io/zone
+            labelSelector:
+              matchExpressions:
+                - key: cnpg.io/cluster
+                  operator: In
+                  values: ["pg-orders"]
+
+  inheritedMetadata:
+    labels:
+      app.kubernetes.io/part-of: minidata-lab
+
+  # ---------------------------------------------------------------------------
+  # 7) 모니터링 — 오퍼레이터가 PodMonitor를 만들어 Prometheus가 긁어 가게 한다
+  # ---------------------------------------------------------------------------
+  monitoring:
+    enablePodMonitor: true
+
+  # ---------------------------------------------------------------------------
+  # 8) 백업 — base backup + WAL 아카이빙 (barman-cloud, S3 호환)
+  #    복구는 externalClusters + bootstrap.recovery 로 같은 버킷에서 PITR 한다.
+  #    CNPG 1.25+ 에서는 in-tree barmanObjectStore가 Barman Cloud Plugin으로
+  #    이관 중이다. 플러그인 형태는 manifests/barman-cloud-objectstore.yaml 참고.
+  # ---------------------------------------------------------------------------
+  backup:
+    # base backup을 standby에서 수행 → primary의 I/O와 캐시를 건드리지 않는다.
+    # target: prefer-standby 는 CNPG 1.24+ 에서 지원된다.
+    target: prefer-standby
+    retentionPolicy: "30d"
+    barmanObjectStore:
+      destinationPath: s3://minidata-pg-backups/pg-orders
+      endpointURL: https://s3.ap-northeast-2.amazonaws.com
+      # MinIO 등 S3 호환이면 endpointURL을 그 주소로 바꾸고 path-style을 켠다.
+      s3Credentials:
+        accessKeyId:
+          name: pg-orders-backup-s3
+          key: ACCESS_KEY_ID
+        secretAccessKey:
+          name: pg-orders-backup-s3
+          key: ACCESS_KEY_SECRET
+        region:
+          name: pg-orders-backup-s3
+          key: REGION
+      wal:
+        compression: gzip
+        # WAL은 작은 파일이 계속 쌓인다 → 병렬 업로드가 지연(RPO)을 줄인다.
+        maxParallel: 4
+      data:
+        compression: gzip
+        # base backup 파일 업로드 동시성. primary가 아니라 standby에서 도므로
+        # 랩에서는 2면 충분하고, 운영에서는 오브젝트 스토어 대역폭을 보고 올린다.
+        jobs: 2
