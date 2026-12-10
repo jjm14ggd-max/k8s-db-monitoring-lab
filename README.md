@@ -46,6 +46,47 @@ k8s-db-monitoring-lab/
 
 ## 2. 아키텍처
 
+### 2-0. 한 장 토폴로지 — 데이터 경로와 관측 경로
+
+```mermaid
+flowchart LR
+    subgraph K8S["Kubernetes · namespace: database"]
+        APP["app / batch"] --> RW["Service<br/>pg-orders-rw"]
+        RW --> P1["pg-orders-1<br/>primary<br/>PVC 50Gi + WAL 10Gi"]
+        P1 -- "streaming WAL (async)" --> P2["pg-orders-2<br/>standby"]
+        P1 -- "streaming WAL (async)" --> P3["pg-orders-3<br/>standby"]
+        P2 -. "승격 후보 (switchover / failover)" .-> RW
+        OP["CloudNativePG operator"] -. "reconcile<br/>인스턴스 수·역할·백업" .-> P1
+    end
+
+    subgraph OBS["namespace: monitoring"]
+        EXP["CNPG 내장 exporter<br/>:9187 (파드마다)"]
+        KUB["kubelet<br/>volume stats"]
+        RULE["PrometheusRule<br/>알람 10종 + 런북"]
+        PROM["Prometheus"]
+        AM["Alertmanager"]
+        GRAF["Grafana<br/>DBA 대시보드 27 패널"]
+        ONCALL["Slack / PagerDuty"]
+    end
+
+    P1 -. "PodMonitor" .-> EXP
+    P2 -. "PodMonitor" .-> EXP
+    P3 -. "PodMonitor" .-> EXP
+    EXP --> PROM
+    KUB --> PROM
+    RULE --> PROM
+    PROM --> AM --> ONCALL
+    PROM --> GRAF
+    P2 -- "barman base backup + WAL" --> S3[("S3 · 30일 보관<br/>PITR")]
+```
+
+- **데이터 경로**: 앱은 `-rw` 서비스 하나만 본다. primary가 죽으면 오퍼레이터가
+  스탠바이를 승격하고 엔드포인트를 바꾼다. 백업은 primary가 아니라 **standby에서** 뜬다.
+- **관측 경로**: 지표는 exporter 한 곳(파드 내장 :9187 + kubelet volume stats)에서만
+  들어오고, 알람 규칙은 PrometheusRule 한 곳에만 있다. 같은 규칙이 Alertmanager로
+  라우팅되고 Grafana 화면과 같은 메트릭 이름을 쓴다(6장의 계약).
+- 아래 2-1·2-2는 같은 그림을 데이터/관측으로 나눠 자세히 설명한 것입니다.
+
 ### 2-1. 데이터 경로 — 쓰기는 한 곳, 복제는 두 곳
 
 ```
@@ -192,6 +233,30 @@ PostgreSQL 16에서 검증됐기 때문에 버전을 맞췄습니다. 17로 올�
   적용되고, 대상은 라벨(`cluster`, `namespace`)로 좁힙니다.
 
 ---
+
+### 5-3. 알람 → 런북 매트릭스
+
+알람이 울린 뒤 **무엇을 먼저 보고, 무엇을 하고, 언제 끝났다고 보는지**를 한 표로
+모았습니다. 각 행의 전문(진단 SQL 전체·원인 후보·주의)은
+`monitoring/postgres-alerts.yaml`의 해당 규칙 위 주석에 있습니다.
+`runbook_url`은 사내 런북 자리표시자입니다(공개 저장소에 사내 주소를 넣지 않음).
+
+| # | 알람 | 신호 (PromQL 요약) | 첫 진단 | 조치 | 끝났다고 보는 기준 |
+|---|---|---|---|---|---|
+| 1 | `CNPGReplicationLagHigh` | `cnpg_pg_replication_lag > 5` · 2m · warning | primary `pg_stat_replication`(replay_lsn 차이), standby `pg_stat_wal_receiver` | WAL 급증 / 디스크 IOPS / 네트워크 구분 → 필요 시 standby 재구축(`kubectl cnpg destroy` 후 join) | `replay_lag`가 5초 미만으로 10분 유지 + 백업 최근 성공 시각으로 실제 RPO 확인 |
+| 2 | `CNPGLongRunningTransaction` | `cnpg_backends_max_tx_duration_seconds > 60` · 2m · warning | `pg_stat_activity`의 `now()-xact_start` 상위, `pg_blocking_pids(pid)`, `pg_locks` | 앱 타임아웃·커넥션 반납 확인 → 필요 시 `pg_terminate_backend` (먼저 `idle_in_transaction_session_timeout`) | 최장 트랜잭션 60초 미만 + `backend_xmin`을 잡는 세션 없음 |
+| 3 | `CNPGConnectionSaturationHigh` | 백엔드 수 ÷ `max_connections` × 100 > 85 (pod 단위) · 5m · warning | `pg_stat_activity`를 `usename, state`로 집계 → idle in transaction·누수 확인 | 앱 풀 크기 × 파드 수 재계산, 급하면 PgBouncer(transaction pooling), `max_connections` 인상은 메모리 재계산 후 | 사용률 85% 미만 10분 유지 + 신규 접속 성공 |
+| 4 | `CNPGDeadlockDetected` | `increase(cnpg_pg_stat_database_deadlocks[10m]) > 0` · 0m · warning | `kubectl logs … \| grep -A20 "deadlock detected"`, `pg_stat_database.deadlocks` | 서로 반대 순서로 잡는 코드 경로 찾기 → 락 순서 통일(PK 오름차순)·트랜잭션 단축·재시도(백오프) | 10분 창 0건 + 재현 경로가 수정됨(세션 kill은 조치가 아님) |
+| 5 | `CNPGTransactionIDWraparoundRisk` | `age(datfrozenxid) / 2^31 × 100 > 70` · 5m · **critical** | `pg_database`의 `age(datfrozenxid)`, `backend_xmin` 상위, 비활성 복제 슬롯, `pg_prepared_xacts` | xmin을 잡는 트랜잭션·슬롯·2PC 제거 → 대상 테이블 `VACUUM (FREEZE)` → 90% 이상이면 다운타임 계획 | 사용률 70% 아래로 내려가고 유지 (2^31의 70% ≈ 15.0억) |
+| 6 | `CNPGCacheHitRatioDrop` | 히트율 < 90% **AND** 1시간 전 대비 5%p↓ · 10m · warning | `pg_statio_user_tables` 미스 상위, `pg_stat_statements`의 `shared_blks_read` 상위 | 플랜·인덱스·쿼리 수정이 먼저, `shared_buffers` 증설은 재기동이 필요해 마지막 | OLTP 정상대(99%대)로 회복 + 같은 쿼리가 다시 안 튀는지 확인 |
+| 7 | `CNPGPersistentVolumeFillingUp` | `kubelet_volume_stats_used/capacity × 100 > 80` · 10m · warning | `kubectl get pvc`, `pg_total_relation_size` 상위 객체, `pg_ls_waldir()`, 비활성 슬롯 | StorageClass가 `allowVolumeExpansion`이면 `kubectl patch`로 증설, 아니면 이전. 삭제·아카이브는 마지막 수단 | 사용률 80% 미만 + 증가율이 다시 완만 |
+| 8 | `CNPGWALArchiveFailing` | `increase(cnpg_pg_stat_archiver_failed_count[15m]) > 0` · 5m · **critical** | `kubectl cnpg status`, `pg_stat_archiver`(`last_failed_wal`, `last_failed_time`), barman 로그의 S3 오류 | IAM 키·버킷 정책·endpoint 수정 → 수동 백업 1회(`kubectl cnpg backup`) | `last_archived_time` 갱신 + 밀린 WAL이 대역폭을 먹지 않고 소진 |
+| 9 | `CNPGInstanceDown` | `cnpg_collector_instances − count(cnpg_collector_up == 1) > 0` · 5m · **critical** | `kubectl get pods -o wide -L cnpg.io/instanceRole`, `describe`(스케줄링·OOM·PVC attach), `kubectl cnpg status` | 단순 재시작이면 오퍼레이터가 재구축. 2대 이상 동시면 노드/스토리지 장애부터 의심 | `cnpg_collector_up` 수 = 인스턴스 수, primary + 승격 후보 유지 |
+| 10 | `CNPGStreamingReplicasDegraded` | `cnpg_pg_replication_streaming_replicas < cnpg_collector_instances − 1` · 5m · warning | primary `pg_stat_replication`(`state`, `sync_state`, `write/flush/replay_lag`), `pg_replication_slots` | standby 로그 → 슬롯/WAL 확인 → 필요 시 재구축(재구축 중에도 primary는 쓰기 가능) | 스트리밍 스탠바이 수 = 인스턴스 수 − 1 (`state = streaming`) |
+
+읽는 순서: **1·10(가용성 여유) → 9(인스턴스) → 8(복구 가능성) → 5(쓰기 정지 위험)**
+순으로 심각도가 올라갑니다. 3·7은 "지금은 되지만 곧 멈춘다", 2·4·6은 "지금 느리거나
+일부 요청이 실패한다"입니다.
 
 ## 6. 메트릭 계약 — 알람과 대시보드가 같은 숫자를 보게
 
